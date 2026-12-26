@@ -1,26 +1,130 @@
-import time
-import threading
-import pytesseract
-import cv2
-import numpy as np
-import tkinter as tk
-from PIL import ImageGrab
+import ctypes
 import re
+import sys
+import threading
+import time
+import tkinter as tk
+
+import numpy as np
 from deep_translator import GoogleTranslator
+from meikiocr import MeikiOCR
+from PIL import ImageGrab
 
-# Path to Tesseract
-pytesseract.pytesseract.tesseract_cmd = r"C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
+# Without this, Windows display scaling (125%, 150%) captures the wrong area
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
 
-# Globals
+# ---- Settings ----
+TRANSLATOR = "offline"   # "offline" = Sugoi v4 on CPU, "google" = lightest (needs internet)
+CPU_THREADS = 4          # lower this if the game stutters
+POLL_SECONDS = 0.1
+
+JAPANESE = re.compile(r"[\u3040-\u30FF\u4E00-\u9FFF]")
+SENTENCE_END = re.compile(r"(?<=[。！？!?])(?![。！？!?」』）])")
+
 capture_region = None
 selection_window = None
-is_translating = False
-start_x = start_y = end_x = end_y = 0
-last_extracted_text = ""
-translation_thread = None
+cache = {}
+google = GoogleTranslator(source="ja", target="en")
+model = sp_ja = sp_en = None
+
+
+def load_translator():
+    global model, sp_ja, sp_en
+    if TRANSLATOR != "offline":
+        return
+    import ctranslate2
+    import sentencepiece
+    from huggingface_hub import snapshot_download
+
+    path = snapshot_download("entai2965/sugoi-v4-ja-en-ctranslate2")
+    model = ctranslate2.Translator(path, device="cpu", compute_type="int8",
+                                   intra_threads=CPU_THREADS)
+    sp_ja = sentencepiece.SentencePieceProcessor(path + "/spm/spm.ja.nopretok.model")
+    sp_en = sentencepiece.SentencePieceProcessor(path + "/spm/spm.en.nopretok.model")
+    # Warm up now so the first real line is not slow
+    model.translate_batch([sp_ja.encode("こんにちは。", out_type=str)])
+
+
+def translate(text):
+    """Return (english, engine)."""
+    if text in cache:
+        return cache[text], "cache"
+
+    if model is None:
+        english, engine = google.translate(text), "Google"
+    else:
+        # One sentence at a time, so long text boxes don't lose sentences
+        sentences = [p for p in SENTENCE_END.split(text) if p]
+        results = model.translate_batch(
+            [sp_ja.encode(p, out_type=str) for p in sentences],
+            beam_size=3, no_repeat_ngram_size=3, disable_unk=True)
+        english = " ".join(sp_en.decode(r.hypotheses[0]) for r in results)
+        engine = "Sugoi v4"
+
+    cache[text] = english
+    return english, engine
+
+
+def show(text):
+    # Tkinter must only be touched from the main thread
+    root.after(0, lambda: translation_label.config(text=text))
+
+
+def worker():
+    ocr = MeikiOCR()  # downloads its models on first run
+    show("Loading translator (first run downloads about 1 GB)...")
+    load_translator()
+    show("Ready. Click 'Select Region'.")
+
+    region = frame = None
+    current = previous = done = ""
+
+    while True:
+        time.sleep(POLL_SECONDS)
+        if not capture_region or selection_window:
+            continue
+        try:
+            if region != capture_region:
+                region, frame, previous, done = capture_region, None, "", ""
+
+            shot = ImageGrab.grab(bbox=region, all_screens=True).convert("RGB")
+            new_frame = np.array(shot)[:, :, ::-1].copy()  # RGB to BGR
+
+            # Only run OCR when the pixels actually changed
+            if frame is None or not np.array_equal(frame, new_frame):
+                frame = new_frame
+                ocr_start = time.time()
+                lines = ocr.run_ocr(frame)
+                print(f"[OCR {time.time() - ocr_start:.2f}s]")
+                current = "".join(l["text"] for l in lines if l["text"])
+
+            # Same text twice in a row = the typewriter effect has finished
+            stable = current == previous
+            previous = current
+            if not stable or current == done or not JAPANESE.search(current):
+                continue
+
+            start = time.time()
+            english, engine = translate(current)
+            done = current
+            show(english)
+            print(f"[{engine} {time.time() - start:.2f}s] {current} -> {english}")
+
+            with open("debug_log.txt", "a", encoding="utf-8") as f:
+                f.write(f"JP: {current}\nEN: {english}\n\n")
+
+        except Exception as e:
+            print(f"[ERROR] {e}")
+            show("An error occurred. Check console.")
+            time.sleep(1)
+
 
 def select_region():
-    global selection_window, canvas, start_x, start_y, end_x, end_y
+    global selection_window
 
     if selection_window:
         return
@@ -28,98 +132,54 @@ def select_region():
     selection_window = tk.Toplevel(root)
     selection_window.attributes("-fullscreen", True)
     selection_window.attributes("-alpha", 0.3)
-    selection_window.config(bg="gray")
+    selection_window.attributes("-topmost", True)
 
-    canvas = tk.Canvas(selection_window, bg="gray", highlightthickness=0)
+    canvas = tk.Canvas(selection_window, bg="gray", highlightthickness=0, cursor="cross")
     canvas.pack(fill=tk.BOTH, expand=True)
+    start = {}
 
-    canvas.bind("<ButtonPress-1>", start_selection)
-    canvas.bind("<B1-Motion>", update_selection)
-    canvas.bind("<ButtonRelease-1>", end_selection)
+    def close(_=None):
+        global selection_window
+        selection_window.destroy()
+        selection_window = None
 
-def start_selection(event):
-    global start_x, start_y
-    start_x, start_y = event.x, event.y
-    canvas.delete("rect")
+    def press(e):
+        start.update(x=e.x_root, y=e.y_root, cx=e.x, cy=e.y)
 
-def update_selection(event):
-    global end_x, end_y
-    end_x, end_y = event.x, event.y
-    canvas.delete("rect")
-    canvas.create_rectangle(start_x, start_y, end_x, end_y, outline="red", width=2, tags="rect")
+    def drag(e):
+        canvas.delete("rect")
+        canvas.create_rectangle(start["cx"], start["cy"], e.x, e.y,
+                                outline="red", width=2, tags="rect")
 
-def end_selection(event):
-    global capture_region, selection_window, is_translating, translation_thread
+    def release(e):
+        global capture_region
+        x1, x2 = sorted((start["x"], e.x_root))
+        y1, y2 = sorted((start["y"], e.y_root))
+        close()
+        if x2 - x1 < 10 or y2 - y1 < 10:
+            translation_label.config(text="Invalid selection! Try again.")
+            return
+        capture_region = (x1, y1, x2, y2)
 
-    end_x, end_y = event.x, event.y
-    selection_window.destroy()
-    selection_window = None
+    canvas.bind("<ButtonPress-1>", press)
+    canvas.bind("<B1-Motion>", drag)
+    canvas.bind("<ButtonRelease-1>", release)
+    selection_window.bind("<Escape>", close)
+    selection_window.focus_force()
 
-    if start_x == end_x or start_y == end_y:
-        translation_label.config(text="Invalid selection! Try again.")
-        return
 
-    capture_region = (min(start_x, end_x), min(start_y, end_y), max(start_x, end_x), max(start_y, end_y))
-
-    if not is_translating:
-        is_translating = True
-        translation_thread = threading.Thread(target=auto_translate, daemon=True)
-        translation_thread.start()
-
-def preprocess_image(image):
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (3, 3), 0)
-    _, binary = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    return binary
-
-def filter_japanese(text):
-    return "".join(re.findall(r'[\u3040-\u30FF\u4E00-\u9FFF\u3000-\u303F]+', text))
-
-def auto_translate():
-    global is_translating
-    while is_translating:
-        capture_and_translate()
-        time.sleep(0.5)
-
-def capture_and_translate():
-    global last_extracted_text
-
-    if not capture_region:
-        return
-
-    x1, y1, x2, y2 = capture_region
-
-    try:
-        screenshot = ImageGrab.grab(bbox=(x1, y1, x2, y2))
-        processed_image = preprocess_image(np.array(screenshot))
-        extracted_text = pytesseract.image_to_string(processed_image, lang="jpn", config="--psm 6 --oem 3").strip()
-        extracted_text = filter_japanese(extracted_text)
-
-        if extracted_text and extracted_text != last_extracted_text:
-            translated_text = GoogleTranslator(source='ja', target='en').translate(extracted_text)
-            translation_label.config(text=translated_text)
-            last_extracted_text = extracted_text
-
-            with open("debug_log.txt", "a", encoding="utf-8") as f:
-                f.write(f"JP: {extracted_text}\nEN: {translated_text}\n\n")
-
-    except Exception as e:
-        print(f"[ERROR] {e}")
-        translation_label.config(text="An error occurred. Check console.")
-
-# GUI setup
 root = tk.Tk()
-root.title("Eroge Live Translator (Google Only)")
-root.geometry("500x250")
+root.title("VN Live Translator")
+root.geometry("600x250")
 root.configure(bg="black")
 root.attributes("-topmost", True)
 root.attributes("-alpha", 0.88)
 
-select_button = tk.Button(root, text="Select Region", command=select_region)
-select_button.pack(pady=10)
+tk.Button(root, text="Select Region", command=select_region).pack(pady=10)
 
-translation_label = tk.Label(root, text="Click 'Select Region' to start", fg="white", bg="black",
-                             font=("Arial", 16, "bold"), wraplength=480, justify="left")
+translation_label = tk.Label(root, text="Loading...", fg="white", bg="black",
+                             font=("Arial", 16, "bold"), wraplength=580, justify="left")
 translation_label.pack(expand=True, fill="both")
 
+threading.Thread(target=worker, daemon=True).start()
 root.mainloop()
